@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>LULC Dashboard (MapLibre + GeoServer + Charts)</title>
+
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+  <style>
+    body { margin:0; font-family: Arial, sans-serif; background:#f7f7f7; }
+    .layout {
+      display:grid;
+      grid-template-columns: 58% 42%;
+      height:100vh;
+      gap:10px;
+      padding:10px;
+    }
+    .panel {
+      background:#fff;
+      border-radius:12px;
+      border:1px solid #ddd;
+      position:relative;
+      overflow:hidden;
+    }
+    #map { width:100%; height:100%; }
+
+    .toolbar {
+      position:absolute;
+      top:10px;
+      left:10px;
+      background:#fff;
+      padding:10px;
+      border-radius:8px;
+      z-index:10;
+      width:220px;
+      border:1px solid #ddd;
+    }
+
+    .toolbar select { width:100%; padding:6px; margin-top:6px; }
+
+    #legend {
+      margin-top:8px;
+      width:100%;
+      border:1px solid #ddd;
+    }
+
+    .right {
+      overflow:auto;
+      padding:10px;
+      display:grid;
+      grid-template-rows:auto auto 1fr;
+      gap:10px;
+    }
+
+    table { width:100%; border-collapse:collapse; font-size:12px; }
+    th, td { border-bottom:1px solid #ddd; padding:6px; }
+  </style>
+</head>
+
+<body>
+<div class="layout">
+
+  <!-- MAP -->
+  <div class="panel">
+    <div class="toolbar">
+      <label for="yearSelect">Year</label>
+      <select id="yearSelect">
+        <option value="2016">2016</option>
+        <option value="2024">2024</option>
+      </select>
+
+      <img id="legend"
+        src="http://localhost:8081/geoserver/wms?REQUEST=GetLegendGraphic&FORMAT=image/png&LAYER=lulc:lulc_2016"
+        alt="LULC legend graphic">
+    </div>
+
+    <div id="map"></div>
+  </div>
+
+  <!-- STATS -->
+  <div class="right">
+    <h3>LULC Change Analysis</h3>
+
+    <canvas id="compareChart"></canvas>
+    <canvas id="deltaChart"></canvas>
+
+    <table>
+      <thead>
+        <tr>
+          <th>Class</th>
+          <th>Area 2016</th>
+          <th>Area 2024</th>
+          <th>Delta</th>
+        </tr>
+      </thead>
+      <tbody id="tableBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<script>
+/* ================= CONFIG ================= */
+const API = "http://localhost:5000";
+const GEOSERVER = "http://localhost:8081/geoserver";
+const WORKSPACE = "lulc";
+let currentYear = "2016";
+
+/* ================= MAP ================= */
+const map = new maplibregl.Map({
+  container: "map",
+  style: {
+    version: 8,
+    sources: {
+      osm: {
+        type: "raster",
+        tiles: ["https://tile.openstreetmap.org/{z}/{x}/{y}.png"],
+        tileSize: 256
+      }
+    },
+    layers: [{ id:"osm", type:"raster", source:"osm" }]
+  },
+  center:[76,23],
+  zoom:8
+});
+
+function wmsUrl(layer) {
+  return `${GEOSERVER}/gwc/service/wms?SERVICE=WMS&VERSION=1.1.1` +
+    `&REQUEST=GetMap&LAYERS=${layer}&FORMAT=image/png&TRANSPARENT=true` +
+    `&SRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256`;
+}
+
+map.on("load", () => {
+  map.addSource("lulc2016", { type:"raster", tiles:[wmsUrl("lulc:lulc_2016")], tileSize:256 });
+  map.addSource("lulc2024", { type:"raster", tiles:[wmsUrl("lulc:lulc_2024")], tileSize:256 });
+
+  map.addLayer({ id:"lulc2016", type:"raster", source:"lulc2016" });
+  map.addLayer({ id:"lulc2024", type:"raster", source:"lulc2024", layout:{visibility:"none"}});
+});
+
+/* ================= YEAR TOGGLE ================= */
+document.getElementById("yearSelect").addEventListener("change", e=>{
+  currentYear = e.target.value;
+  map.setLayoutProperty("lulc2016","visibility", currentYear==="2016"?"visible":"none");
+  map.setLayoutProperty("lulc2024","visibility", currentYear==="2024"?"visible":"none");
+
+  document.getElementById("legend").src =
+    `${GEOSERVER}/wms?REQUEST=GetLegendGraphic&FORMAT=image/png&LAYER=${WORKSPACE}:lulc_${currentYear}`;
+});
+
+/* ================= POPUP (GetFeatureInfo via PROXY) ================= */
+map.on("click", async e=>{
+  const b = map.getBounds();
+  const bbox = `${b.getSouthWest().lng},${b.getSouthWest().lat},${b.getNorthEast().lng},${b.getNorthEast().lat}`;
+
+  const url =
+    `${GEOSERVER}/lulc/wms?SERVICE=WMS&VERSION=1.1.1&REQUEST=GetFeatureInfo`+
+    `&LAYERS=${WORKSPACE}:lulc_${currentYear}`+
+    `&QUERY_LAYERS=${WORKSPACE}:lulc_${currentYear}`+
+    `&SRS=EPSG:4326&BBOX=${bbox}`+
+    `&WIDTH=${map.getCanvas().width}&HEIGHT=${map.getCanvas().height}`+
+    `&X=${Math.round(e.point.x)}&Y=${Math.round(e.point.y)}`+
+    `&INFO_FORMAT=application/json`;
+
+  const res = await fetch(`/proxy/geoserver?url=${encodeURIComponent(url)}`);
+  const data = await res.json();
+
+  if (!data.features || data.features.length === 0) return;
+
+  const p = data.features[0].properties;
+
+  new maplibregl.Popup()
+    .setLngLat(e.lngLat)
+    .setHTML(`<b>Class:</b> ${p.class}<br/><b>Year:</b> ${currentYear}`)
+    .addTo(map);
+});
+
+/* ================= CHARTS ================= */
+async function loadStats() {
+  const r = await fetch(API+"/api/stats/change");
+  const d = await r.json();
+
+  const labels = d.map(x=>x.class);
+  new Chart(compareChart,{
+    type:"bar",
+    data:{labels,
+      datasets:[
+        {label:"2016", data:d.map(x=>x.area_ha_2016)},
+        {label:"2024", data:d.map(x=>x.area_ha_2024)}
+      ]}
+  });
+
+  new Chart(deltaChart,{
+    type:"bar",
+    data:{labels, datasets:[{label:"Delta", data:d.map(x=>x.delta_ha)}]}
+  });
+
+  const tb = document.getElementById("tableBody");
+  d.forEach(x=>{
+    tb.innerHTML += `<tr>
+      <td>${x.class}</td>
+      <td>${x.area_ha_2016}</td>
+      <td>${x.area_ha_2024}</td>
+      <td>${x.delta_ha}</td>
+    </tr>`;
+  });
+}
+
+loadStats();
+</script>
+</body>
+</html>
